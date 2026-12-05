@@ -1,0 +1,6 @@
+customtkinter
+paramiko
+requests
+scp
+python-docx
+pyinstaller
