@@ -4,36 +4,81 @@ import tempfile
 import scp
 
 def escape_sed(text):
-    """Экранирует спецсимволы для безопасной работы с утилитой sed."""
     return text.replace('\\', '\\\\').replace('&', '\\&').replace('|', '\\|')
 
-def configure_snr_router(client, pppoe_login, pppoe_password, wifi_ssid, wifi_password, enable_wan, log=print):
-    """Настраивает PPPoE, WAN и Wi-Fi (с поддержкой заводских настроек)."""
-    
-    if pppoe_login or pppoe_password:
-        log("Настройка PPPoE...")
-        pppoe_cmds = [
-            "uci set network.vpn.proto='pppoe'",
-            "uci set network.vpn.ifname='eth1'",
-            "uci set network.vpn.defaultroute='1'",
-        ]
-        if pppoe_login:
-            pppoe_cmds.append(f"uci set network.vpn.username='{pppoe_login}'")
-        if pppoe_password:
-            pppoe_cmds.append(f"uci set network.vpn.password='{pppoe_password}'")
-        
-        pppoe_cmds.extend([
-            "uci set network.vpn.disabled='0'",
-            "uci set network.vpn.auto='1'",
-            "uci commit network"
-        ])
-        for cmd in pppoe_cmds:
-            client.exec_command(cmd)
+def disable_igmp(client, log):
+    log("Отключение IGMP-прокси...")
+    cmds = [
+        "uci set igmpproxy.@igmpproxy[0].enable='0'",
+        "uci set igmpproxy.@igmpproxy[0].respawn='0'",
+        "uci commit igmpproxy",
+        "/etc/init.d/igmpproxy stop",
+        "/etc/init.d/igmpproxy disable",
+        "rm -f /etc/rc.d/*igmpproxy*",
+        "killall igmpproxy > /dev/null 2>&1"
+    ]
+    for cmd in cmds:
+        client.exec_command(cmd)
+    log("  IGMP-прокси успешно отключен.")
+
+def enable_auto_update(client, log):
+    log("Включение автообновления (по расписанию)...")
+    cmds = [
+        "uci set autoupdate.main.enable='1'",
+        "uci commit autoupdate",
+        "/etc/init.d/autoupdate enable",
+        "/etc/init.d/autoupdate start"
+    ]
+    for cmd in cmds:
+        client.exec_command(cmd)
+
+def trigger_ubus_update(client, log=print):
+    """Запускает обновление через встроенный демон fwupdate (как кнопка в вебе)."""
+    log("Запуск обновления через ubus (fwupdate)...")
+    try:
+        # Отправляем команду в фоне, чтобы не ждать ее завершения в SSH
+        # force="1" заставляет проверить обновления принудительно
+        cmd = "ubus call fwupdate update '{\"force\":\"1\", \"timeout\": 300}' > /tmp/fw_update.log 2>&1 &"
+        client.exec_command(cmd)
+        log("  ✅ Команда отправлена. Роутер проверяет сервер обновлений.")
+        return True
+    except Exception as e:
+        log(f"  [ОШИБКА] Не удалось запустить ubus update: {e}")
+        return False
+
+def configure_snr_router(client, router_model, pppoe_login, pppoe_password, wifi_ssid, wifi_password, enable_wan, reboot=True, log=print):
+    if "AC-12" in router_model.upper():
+        wifi_file_2g = "/etc/wireless/mt7628/mt7628.dat"
+        wifi_file_5g = "/etc/wireless/mt7663/mt7663.2.dat"
     else:
-        log("Настройка PPPoE пропущена (оставлены заводские настройки).")
+        wifi_file_2g = "/etc/wireless/mt7981/mt7981.dbdc.b0.dat"
+        wifi_file_5g = "/etc/wireless/mt7981/mt7981.dbdc.b1.dat"
+
+    log("Настройка PPPoE (используем eth0) и Wi-Fi...")
+    
+    general_cmds = [
+        "uci set network.wan.proto='none'",
+        "uci set network.vpn.proto='pppoe'",
+        "uci set network.vpn.ifname='eth0'",
+        "uci set network.vpn.peerdns='1'",
+        "uci set network.vpn.defaultroute='1'",
+        "uci set network.vpn.ipv6='0'",
+        "uci set network.vpn.disabled='0'",
+        "uci commit network"
+    ]
+    
+    if pppoe_login:
+        general_cmds.append(f"uci set network.vpn.username='{pppoe_login}'")
+    if pppoe_password:
+        general_cmds.append(f"uci set network.vpn.password='{pppoe_password}'")
+
+    for cmd in general_cmds:
+        client.exec_command(cmd)
+
+    disable_igmp(client, log)
+    enable_auto_update(client, log)
 
     if enable_wan:
-        log("Применение правил LAN/WAN...")
         firewall_cmds = [
             "uci set firewall.ssh=rule", "uci set firewall.ssh.name='Allow-SSH-WAN'",
             "uci set firewall.ssh.src='wan'", "uci set firewall.ssh.dest_port='22'",
@@ -51,17 +96,16 @@ def configure_snr_router(client, pppoe_login, pppoe_password, wifi_ssid, wifi_pa
         ]
         for cmd in firewall_cmds:
             client.exec_command(cmd)
-            
-        stdin, stdout, stderr = client.exec_command("uci get firewall.@zone[1].network")
-        if "vpn" not in stdout.read().decode():
-            client.exec_command("uci add_list firewall.@zone[1].network='vpn'")
-            client.exec_command("uci commit firewall")
-        client.exec_command("/etc/init.d/firewall reload")
-        log("  Правила LAN/WAN применены.")
 
-    # --- НАСТРОЙКА WI-FI ЧЕРЕЗ РЕДАКТИРОВАНИЕ ФАЙЛОВ ---
     if wifi_ssid or wifi_password:
-        log("Настройка Wi-Fi (правка файлов mt7981)...")
+        log(f"Настройка Wi-Fi...")
+        if "AX-10" in router_model.upper():
+            stdin, stdout, stderr = client.exec_command("ls /etc/wireless/")
+            wireless_dirs = stdout.read().decode()
+            if "mt7915" in wireless_dirs:
+                wifi_file_2g = "/etc/wireless/mt7915/mt7915.dbdc.b0.dat"
+                wifi_file_5g = "/etc/wireless/mt7915/mt7915.dbdc.b1.dat"
+
         ssid_2g = escape_sed(wifi_ssid) if wifi_ssid else ""
         ssid_5g = escape_sed(f"{wifi_ssid}-5G") if wifi_ssid else ""
         passwd = escape_sed(wifi_password) if wifi_password else ""
@@ -69,55 +113,54 @@ def configure_snr_router(client, pppoe_login, pppoe_password, wifi_ssid, wifi_pa
         wifi_cmds = []
         if wifi_ssid:
             wifi_cmds.extend([
-                f"sed -i 's|^SSID1=.*|SSID1={ssid_2g}|' /etc/wireless/mt7981/mt7981.dbdc.b0.dat",
-                f"sed -i 's|^SSID1=.*|SSID1={ssid_5g}|' /etc/wireless/mt7981/mt7981.dbdc.b1.dat"
+                f"sed -i 's|^SSID1=.*|SSID1={ssid_2g}|' {wifi_file_2g}",
+                f"sed -i 's|^SSID1=.*|SSID1={ssid_5g}|' {wifi_file_5g}"
             ])
         if wifi_password:
             wifi_cmds.extend([
-                f"sed -i 's|^WPAPSK1=.*|WPAPSK1={passwd}|' /etc/wireless/mt7981/mt7981.dbdc.b0.dat",
-                f"sed -i 's|^WPAPSK1=.*|WPAPSK1={passwd}|' /etc/wireless/mt7981/mt7981.dbdc.b1.dat"
+                f"sed -i 's|^WPAPSK1=.*|WPAPSK1={passwd}|' {wifi_file_2g}",
+                f"sed -i 's|^WPAPSK1=.*|WPAPSK1={passwd}|' {wifi_file_5g}"
             ])
-            
         for cmd in wifi_cmds:
             client.exec_command(cmd)
-        log("  Настройки Wi-Fi успешно записаны.")
-    else:
-        log("Настройка Wi-Fi пропущена (оставлены заводские настройки).")
 
-    # --- СОЗДАНИЕ СКРИПТА АВТОНАСТРОЙКИ ---
     log("Создание скрипта для будущих сбросов (uci-defaults)...")
     with tempfile.TemporaryDirectory() as tmpdir:
         script_path = os.path.join(tmpdir, "99-custom")
         with open(script_path, "w", newline="\n") as f:
             f.write("#!/bin/sh\n")
-            f.write("sleep 5\n")
+            f.write("sleep 10\n")
             
-            if pppoe_login or pppoe_password:
-                f.write("uci set network.vpn.proto='pppoe'\n")
-                f.write("uci set network.vpn.ifname='eth1'\n")
-                f.write("uci set network.vpn.defaultroute='1'\n")
-                if pppoe_login:
-                    f.write(f"uci set network.vpn.username='{pppoe_login}'\n")
-                if pppoe_password:
-                    f.write(f"uci set network.vpn.password='{pppoe_password}'\n")
-                f.write("uci set network.vpn.disabled='0'\n")
-                f.write("uci set network.vpn.auto='1'\n")
-                f.write("uci commit network\n")
+            f.write("uci set network.wan.proto='none'\n")
+            f.write("uci set network.vpn.proto='pppoe'\n")
+            f.write("uci set network.vpn.ifname='eth0'\n")
+            f.write("uci set network.vpn.disabled='0'\n")
             
-            # Записываем настройки Wi-Fi в скрипт для сбросов, только если они заданы
+            if pppoe_login:
+                f.write(f"uci set network.vpn.username='{pppoe_login}'\n")
+            if pppoe_password:
+                f.write(f"uci set network.vpn.password='{pppoe_password}'\n")
+                
+            f.write("uci commit network\n")
+            
+            f.write("uci set igmpproxy.@igmpproxy[0].enable='0'\n")
+            f.write("uci set igmpproxy.@igmpproxy[0].respawn='0'\n")
+            f.write("uci commit igmpproxy\n")
+            f.write("/etc/init.d/igmpproxy disable\n")
+            f.write("rm -f /etc/rc.d/*igmpproxy*\n")
+            
+            f.write("uci set autoupdate.main.enable='1'\n")
+            f.write("uci commit autoupdate\n")
+            f.write("/etc/init.d/autoupdate enable\n")
+            
             if wifi_ssid:
-                f.write(f"sed -i 's|^SSID1=.*|SSID1={ssid_2g}|' /etc/wireless/mt7981/mt7981.dbdc.b0.dat\n")
-                f.write(f"sed -i 's|^SSID1=.*|SSID1={ssid_5g}|' /etc/wireless/mt7981/mt7981.dbdc.b1.dat\n")
+                f.write(f"sed -i 's|^SSID1=.*|SSID1={ssid_2g}|' {wifi_file_2g}\n")
+                f.write(f"sed -i 's|^SSID1=.*|SSID1={ssid_5g}|' {wifi_file_5g}\n")
             if wifi_password:
-                f.write(f"sed -i 's|^WPAPSK1=.*|WPAPSK1={passwd}|' /etc/wireless/mt7981/mt7981.dbdc.b0.dat\n")
-                f.write(f"sed -i 's|^WPAPSK1=.*|WPAPSK1={passwd}|' /etc/wireless/mt7981/mt7981.dbdc.b1.dat\n")
+                f.write(f"sed -i 's|^WPAPSK1=.*|WPAPSK1={passwd}|' {wifi_file_2g}\n")
+                f.write(f"sed -i 's|^WPAPSK1=.*|WPAPSK1={passwd}|' {wifi_file_5g}\n")
             
-            if enable_wan:
-                f.write("uci set firewall.ssh=rule\n"); f.write("uci set firewall.ssh.name='Allow-SSH-WAN'\n"); f.write("uci set firewall.ssh.src='wan'\n"); f.write("uci set firewall.ssh.dest_port='22'\n"); f.write("uci set firewall.ssh.proto='tcp'\n"); f.write("uci set firewall.ssh.target='ACCEPT'\n"); f.write("uci set firewall.ssh.enabled='1'\n")
-                f.write("uci set firewall.http=rule\n"); f.write("uci set firewall.http.name='Allow-HTTP-WAN'\n"); f.write("uci set firewall.http.src='wan'\n"); f.write("uci set firewall.http.dest_port='80'\n"); f.write("uci set firewall.http.proto='tcp'\n"); f.write("uci set firewall.http.target='ACCEPT'\n"); f.write("uci set firewall.http.enabled='1'\n")
-                f.write("uci set firewall.https=rule\n"); f.write("uci set firewall.https.name='Allow-HTTPS-WAN'\n"); f.write("uci set firewall.https.src='wan'\n"); f.write("uci set firewall.https.dest_port='443'\n"); f.write("uci set firewall.https.proto='tcp'\n"); f.write("uci set firewall.https.target='ACCEPT'\n"); f.write("uci set firewall.https.enabled='1'\n")
-                f.write("uci add_list firewall.@zone[1].network='vpn'\n")
-                f.write("uci commit firewall\n")
+            f.write("reload_config\n")
             f.write("exit 0\n")
         
         try:
@@ -130,13 +173,16 @@ def configure_snr_router(client, pppoe_login, pppoe_password, wifi_ssid, wifi_pa
     client.exec_command("mkdir -p /etc/uci-defaults")
     client.exec_command("mv /tmp/99-custom /etc/uci-defaults/99-custom")
     client.exec_command("chmod +x /etc/uci-defaults/99-custom")
-    
-    log("Перезагрузка роутера для применения всех настроек...")
-    client.exec_command("reboot")
-    time.sleep(5)
+
+    if reboot:
+        log("Перезагрузка роутера для применения настроек...")
+        try:
+            client.exec_command("reboot")
+        except Exception:
+            pass
+        time.sleep(5)
 
 def set_admin_password(client, new_password, log=print):
-    """Меняет пароль администратора (Admin)."""
     log("Смена пароля администратора...")
     cmd = "passwd Admin"
     stdin, stdout, stderr = client.exec_command(cmd)
