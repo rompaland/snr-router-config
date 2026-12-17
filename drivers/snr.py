@@ -6,6 +6,16 @@ import scp
 def escape_sed(text):
     return text.replace('\\', '\\\\').replace('&', '\\&').replace('|', '\\|')
 
+def get_wan_interface(router_model):
+    """Возвращает имя физического WAN-интерфейса для конкретной модели."""
+    model_upper = router_model.upper()
+    if "AX-2" in model_upper:
+        return "eth1"
+    if "AC-12" in model_upper:
+        return "eth0.2"
+    # Для AX-10, MD2 и остальных по умолчанию используем eth0
+    return "eth0"
+
 def disable_igmp(client, log):
     log("Отключение IGMP-прокси...")
     cmds = [
@@ -33,11 +43,9 @@ def enable_auto_update(client, log):
         client.exec_command(cmd)
 
 def trigger_ubus_update(client, log=print):
-    """Запускает обновление через встроенный демон fwupdate (как кнопка в вебе)."""
+    """Запускает обновление через встроенный демон fwupdate."""
     log("Запуск обновления через ubus (fwupdate)...")
     try:
-        # Отправляем команду в фоне, чтобы не ждать ее завершения в SSH
-        # force="1" заставляет проверить обновления принудительно
         cmd = "ubus call fwupdate update '{\"force\":\"1\", \"timeout\": 300}' > /tmp/fw_update.log 2>&1 &"
         client.exec_command(cmd)
         log("  ✅ Команда отправлена. Роутер проверяет сервер обновлений.")
@@ -47,6 +55,9 @@ def trigger_ubus_update(client, log=print):
         return False
 
 def configure_snr_router(client, router_model, pppoe_login, pppoe_password, wifi_ssid, wifi_password, enable_wan, reboot=True, log=print):
+    wan_iface = get_wan_interface(router_model)
+    log(f"Модель {router_model}, WAN-интерфейс: {wan_iface}")
+
     if "AC-12" in router_model.upper():
         wifi_file_2g = "/etc/wireless/mt7628/mt7628.dat"
         wifi_file_5g = "/etc/wireless/mt7663/mt7663.2.dat"
@@ -54,12 +65,12 @@ def configure_snr_router(client, router_model, pppoe_login, pppoe_password, wifi
         wifi_file_2g = "/etc/wireless/mt7981/mt7981.dbdc.b0.dat"
         wifi_file_5g = "/etc/wireless/mt7981/mt7981.dbdc.b1.dat"
 
-    log("Настройка PPPoE (используем eth0) и Wi-Fi...")
+    log("Настройка PPPoE и Wi-Fi...")
     
     general_cmds = [
         "uci set network.wan.proto='none'",
         "uci set network.vpn.proto='pppoe'",
-        "uci set network.vpn.ifname='eth0'",
+        f"uci set network.vpn.ifname='{wan_iface}'",
         "uci set network.vpn.peerdns='1'",
         "uci set network.vpn.defaultroute='1'",
         "uci set network.vpn.ipv6='0'",
@@ -133,7 +144,7 @@ def configure_snr_router(client, router_model, pppoe_login, pppoe_password, wifi
             
             f.write("uci set network.wan.proto='none'\n")
             f.write("uci set network.vpn.proto='pppoe'\n")
-            f.write("uci set network.vpn.ifname='eth0'\n")
+            f.write(f"uci set network.vpn.ifname='{wan_iface}'\n")
             f.write("uci set network.vpn.disabled='0'\n")
             
             if pppoe_login:
@@ -161,6 +172,10 @@ def configure_snr_router(client, router_model, pppoe_login, pppoe_password, wifi
                 f.write(f"sed -i 's|^WPAPSK1=.*|WPAPSK1={passwd}|' {wifi_file_5g}\n")
             
             f.write("reload_config\n")
+            f.write("sleep 3\n")
+            f.write("ubus call network.interface.vpn up\n")
+            f.write("sleep 1\n")
+            f.write("ifup vpn\n")
             f.write("exit 0\n")
         
         try:
